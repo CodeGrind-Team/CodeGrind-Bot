@@ -15,18 +15,33 @@ if [[ -z "${ATLAS_URI:-}" ]]; then
   read -rsp "Atlas connection string (mongodb+srv://...): " ATLAS_URI
   echo
 fi
-[[ -n "$ATLAS_URI" ]] || { echo "No connection string given" >&2; exit 1; }
-export ATLAS_URI
+# Tolerate common paste mistakes: CR/whitespace, a `MONGODB_URI=` prefix
+# copied from .env, and surrounding quotes.
+ATLAS_URI="${ATLAS_URI//$'\r'/}"
+ATLAS_URI="$(printf '%s' "$ATLAS_URI" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+ATLAS_URI="${ATLAS_URI#MONGODB_URI=}"
+ATLAS_URI="${ATLAS_URI#[\"\']}"
+ATLAS_URI="${ATLAS_URI%[\"\']}"
+if [[ ! "$ATLAS_URI" =~ ^mongodb(\+srv)?:// ]]; then
+  echo "That doesn't look like a MongoDB URI (must start with mongodb+srv:// or mongodb://)." >&2
+  echo "Got: ${ATLAS_URI:0:14}... (${#ATLAS_URI} chars)" >&2
+  exit 1
+fi
 
 mkdir -p backups data/mongo
 docker compose up -d --wait mongo
 
-# Run mongosh JS against a URI inside the mongo container. `-e NAME` (no
-# value) forwards the variable from this environment, so the URI never
-# appears on the docker command line.
+# Run a command inside the mongo container with a URI read from stdin as $U,
+# so the URI never appears on the docker command line and we don't depend on
+# `docker compose exec -e` forwarding behaviour (varies across versions).
+with_uri() { # $1 = URI, $2 = shell snippet using "$U" (and "$1"), $3.. = args
+  local uri="$1" snippet="$2"; shift 2
+  printf '%s\n' "$uri" | docker compose exec -T mongo \
+    sh -c "IFS= read -r U; $snippet" sh "$@"
+}
+# shellcheck disable=SC2016 # $U/$1 expand inside the container, on purpose
 mongosh_eval() { # $1 = URI, $2 = JS
-  URI="$1" JS="$2" docker compose exec -T -e URI -e JS mongo \
-    sh -c 'mongosh --quiet "$URI" --eval "$JS"'
+  with_uri "$1" 'exec mongosh --quiet "$U" --eval "$1"' "$2"
 }
 LOCAL_URI="mongodb://localhost:27017/"
 COUNTS_JS='const d = db.getSiblingDB("bot");
@@ -39,14 +54,21 @@ if [[ "$local_collections" != "0" && "${FORCE:-0}" != "1" ]]; then
   exit 1
 fi
 
+# Fail fast on a bad URI/password/network before stopping the bot.
+echo "Checking Atlas connection"
+if ! mongosh_eval "$ATLAS_URI" 'db.adminCommand({ ping: 1 }).ok' >/dev/null; then
+  echo "Could not connect to Atlas with that URI (check password / Atlas IP access list)." >&2
+  exit 1
+fi
+
 # Stop the bot so nothing is written to Atlas mid-copy.
 docker compose stop app || true
 
 dump="backups/atlas-$(date +%Y%m%d-%H%M%S).archive.gz"
 trap 'rm -f "$dump.tmp"' EXIT
 echo "Dumping Atlas -> $dump"
-docker compose exec -T -e ATLAS_URI mongo \
-  sh -c 'mongodump --uri="$ATLAS_URI" --db=bot --archive --gzip' > "$dump.tmp"
+# shellcheck disable=SC2016 # $U expands inside the container, on purpose
+with_uri "$ATLAS_URI" 'exec mongodump --uri="$U" --db=bot --archive --gzip' > "$dump.tmp"
 [[ -s "$dump.tmp" ]] || { echo "Atlas dump is empty, aborting" >&2; exit 1; }
 mv "$dump.tmp" "$dump"
 
