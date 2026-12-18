@@ -1,3 +1,10 @@
+# Rotate container logs so they can't slowly fill the boot volume.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   app:
     container_name: codegrind-bot
@@ -16,6 +23,7 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+    logging: *default-logging
     restart: unless-stopped
 
   mongo:
@@ -25,9 +33,14 @@ services:
     command: [ "--wiredTigerCacheSizeGB", "1" ]
     # No `ports:` on purpose: only reachable from containers on this compose
     # network, so it is never exposed to the internet and needs no auth.
+    # Bind mount (not a named volume) so `docker compose down -v` or
+    # `docker system prune --volumes` can't delete the database.
     volumes:
-      - mongo-data:/data/db
+      - ./data/mongo:/data/db
     mem_limit: 2g
+    # Give mongod time to flush and shut down cleanly before SIGKILL.
+    stop_grace_period: 60s
+    logging: *default-logging
     healthcheck:
       test: [ "CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok" ]
       interval: 10s
@@ -49,6 +62,7 @@ services:
       - DD_LOGS_ENABLED=true
       - DD_LOGS_CONFIG_CONTAINER_COLLECT_ALL=true
       - DD_CONTAINER_EXCLUDE=name:datadog-agent
+      - DD_CONTAINER_EXCLUDE_LOGS=name:codegrind-mongo
       - DD_HOSTNAME_TRUST_UTS_NAMESPACE=true
     ports:
       - "8125:8125/udp"
@@ -59,6 +73,3 @@ services:
       - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
     restart: unless-stopped
     profiles: [ "datadog" ]
-
-volumes:
-  mongo-data:

@@ -187,5 +187,5 @@ temp/
 
 # MacOS
 .DS_Store
-# Self-hosted MongoDB dumps
+# Self-hosted MongoDB data (data/ is ignored above) and dumps
 backups/
