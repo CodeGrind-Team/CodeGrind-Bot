@@ -92,3 +92,6 @@ venv/
 src/temp
 src/logs
 **/*.log
+# Self-hosted MongoDB data and dumps
+data/
+backups/
